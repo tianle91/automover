@@ -520,6 +520,68 @@ class FindConfigTests(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_folders_require_both_name_and_metadata_through_cli(self):
+        config = METADATA_SAMPLE.replace(
+            "  metadata:\n",
+            "  keywords:\n    - special\n"
+            "  globs:\n    - 'xhslink.com_*'\n    - 'xiaohongshu.com_*'\n"
+            "    - 'rednote.com_*'\n  metadata:\n",
+        )
+        matching = ("xhslink.com_good", "xiaohongshu.com_good", "rednote.com_good", "special")
+        excluded = ("rednote.com_missing", "rednote.com_wrong", "other-platform_post")
+        valid_metadata = '{"作者ID": "author-123"}'
+        files = {
+            "automover.yaml": config,
+            "rednote.com_missing/image.jpeg": "image",
+            "rednote.com_wrong/metadata.json": '{"作者ID": "other-author"}',
+            "other-platform_post/metadata.json": valid_metadata,
+            "rednote.com_standalone.jpeg": "standalone",
+        }
+        for folder in matching:
+            files[f"{folder}/metadata.json"] = valid_metadata
+            files[f"{folder}/image.jpeg"] = "image"
+        with write_tree(files) as name:
+            cwd = Path(name)
+            code, out, err = run(cwd, [])
+            self.assertEqual(code, 0, err)
+            self.assertFalse((cwd / "sorted").exists())
+            for folder in matching:
+                self.assertIn(f"{folder} -> sorted/Kelly/{folder}", out)
+                self.assertTrue((cwd / folder / "metadata.json").is_file())
+            self.assertIn("glob: rednote.com_*, metadata: metadata.json record 1", out)
+            self.assertIn("keyword: special, metadata: metadata.json record 1", out)
+            for folder in excluded:
+                self.assertNotIn(f"{folder} ->", out)
+            code, out, err = run(cwd, ["--apply", "--verbose"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(
+                sorted(p.name for p in (cwd / "sorted/Kelly").iterdir()), sorted(matching)
+            )
+            for folder in matching:
+                self.assertEqual((cwd / "sorted/Kelly" / folder / "image.jpeg").read_text(), "image")
+                self.assertFalse((cwd / folder).exists())
+            for folder in excluded:
+                self.assertTrue((cwd / folder).is_dir())
+            self.assertTrue((cwd / "rednote.com_standalone.jpeg").is_file())
+
+    def test_name_only_group_can_match_without_metadata(self):
+        config = METADATA_SAMPLE.replace("kelly:\n", "kelly:\n  keywords:\n    - post\n")
+        config += """\
+by_name:
+  target_path: sorted/Name
+  move_targets:
+    files: false
+    folders: true
+  keywords:
+    - post
+"""
+        with write_tree({"automover.yaml": config, "post/image.jpeg": "image"}) as name:
+            cwd = Path(name)
+            code, out, err = run(cwd, ["--apply"])
+            self.assertEqual(code, 0, err)
+            self.assertTrue((cwd / "sorted/Name/post/image.jpeg").is_file())
+            self.assertFalse((cwd / "sorted/Kelly").exists())
+
     def test_schema_validates_metadata_only_group(self):
         with write_tree({"automover.yaml": METADATA_SAMPLE}) as name:
             code, out, err = run(Path(name), ["--validate"])
@@ -629,22 +691,24 @@ class MetadataTests(unittest.TestCase):
         self.assertIsNotNone(automover.metadata_match_reason([{"作品标签": "健身穿搭 小麦色"}], rule))
         self.assertIsNone(automover.metadata_match_reason([{"作者ID": "健身穿搭"}], rule))
 
-    def test_metadata_errors_warn_once_and_filename_can_still_match(self):
+    def test_metadata_errors_warn_once_and_name_cannot_bypass_metadata(self):
         config = METADATA_SAMPLE + METADATA_SAMPLE.replace("kelly:", "other:").replace(
             "sorted/Kelly", "sorted/Other"
         )
-        # Only the first group matches the folder's name, even when JSON is invalid.
+        # Matching the folder's name still requires valid matching metadata.
         config = config.replace("kelly:\n", "kelly:\n  keywords:\n    - post\n")
         for contents in ("{invalid", '"scalar"', '[{"作者ID": "author-123"}, 123]', "\ud800"):
             with self.subTest(contents=repr(contents)):
                 with write_tree({"automover.yaml": config, "post/metadata.json": ""}) as name:
                     cwd = Path(name)
                     (cwd / "post/metadata.json").write_bytes(contents.encode("utf-8", errors="surrogatepass"))
-                    code, out, err = run(cwd, [])
+                    code, out, err = run(cwd, ["--apply", "--verbose"])
                     self.assertEqual(code, 0, err)
                     self.assertEqual(err.count("could not read metadata"), 1)
                     self.assertIn("post/metadata.json", err)
-                    self.assertIn("post -> sorted/Kelly/post", out)
+                    self.assertIn("name/metadata requirements not satisfied", out)
+                    self.assertTrue((cwd / "post/metadata.json").is_file())
+                    self.assertFalse((cwd / "sorted").exists())
 
     def test_missing_fields_and_metadata_leave_folder_unmatched(self):
         for contents in (None, "{}", "[]", '{"作者ID": null}'):
@@ -656,7 +720,7 @@ class MetadataTests(unittest.TestCase):
                     code, out, err = run(Path(name), ["--apply", "--verbose"])
                     self.assertEqual(code, 0, err)
                     self.assertEqual(err, "")
-                    self.assertIn("no name or metadata match", out)
+                    self.assertIn("name/metadata requirements not satisfied", out)
                     self.assertTrue((Path(name) / "post/image.jpeg").is_file())
 
     def test_wrong_field_type_warns_and_valid_record_can_match(self):

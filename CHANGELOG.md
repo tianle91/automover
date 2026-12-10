@@ -17,6 +17,8 @@ The current version is the single line in [`VERSION`](VERSION). `python3 automov
 
 ### Changed
 
+- Folder rules with both name matchers and metadata now require both to match, consistently with file name/type filtering. Metadata-only folder rules continue to match on metadata alone.
+
 - Keywords now match case-sensitive whole words or phrases. Spaces, punctuation, and underscores separate words, so `ive` no longer matches `live`. Use globs such as `*ive*` for substring matching or `IMG_*` for prefixes.
 
 ### Fixed
