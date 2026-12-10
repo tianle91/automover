@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -41,6 +42,21 @@ docs:
   keywords:
     - invoice
     - report
+"""
+
+METADATA_SAMPLE = """\
+kelly:
+  target_path: sorted/Kelly
+  move_targets:
+    files: false
+    folders: true
+  metadata:
+    file: metadata.json
+    fields:
+      - 作者ID
+    keywords:
+      - author-123
+    match: exact
 """
 
 
@@ -501,6 +517,222 @@ class FindConfigTests(unittest.TestCase):
         with write_tree({}) as name:
             with self.assertRaises(automover.ConfigError):
                 automover.find_config(Path(name), None, lambda m: None)
+
+
+class MetadataTests(unittest.TestCase):
+    def test_schema_validates_metadata_only_group(self):
+        with write_tree({"automover.yaml": METADATA_SAMPLE}) as name:
+            code, out, err = run(Path(name), ["--validate"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("Config OK", out)
+
+    def test_schema_rejects_incompatible_file_and_folder_settings(self):
+        for files, folders, expected in (
+            (True, False, "metadata only matches folders; set folders: true"),
+            (True, True, "use files: false for metadata-only groups"),
+        ):
+            data = automover.load_simple_yaml(METADATA_SAMPLE)
+            data["kelly"]["move_targets"] = {"files": files, "folders": folders}
+            with self.subTest(files=files, folders=folders):
+                with self.assertRaisesRegex(automover.ConfigError, expected):
+                    automover.validate_groups(data, ROOT)
+
+    def test_schema_rejects_invalid_metadata_rules(self):
+        cases = (
+            ("file", "../metadata.json", "single filename"),
+            ("file", "/metadata.json", "single filename"),
+            ("file", "nested/metadata.json", "single filename"),
+            ("file", "nested\\metadata.json", "single filename"),
+            ("file", "..", "single filename"),
+            ("file", "", "single filename"),
+            ("file", None, "single filename"),
+            ("fields", [], "non-empty list"),
+            ("fields", ["作者ID", "作者ID"], "duplicate metadata.fields"),
+            ("keywords", [123], "must contain non-empty strings"),
+            ("match", "contains", "must be exact or whole_word"),
+            ("unexpected", True, "unknown keys"),
+        )
+        for key, value, expected in cases:
+            data = automover.load_simple_yaml(METADATA_SAMPLE)
+            data["kelly"]["metadata"][key] = value
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(automover.ConfigError, expected):
+                    automover.validate_groups(data, ROOT)
+        for value, expected in ((None, "must be a mapping"), ({}, "missing keys")):
+            data = automover.load_simple_yaml(METADATA_SAMPLE)
+            data["kelly"]["metadata"] = value
+            with self.subTest(metadata=value):
+                with self.assertRaisesRegex(automover.ConfigError, expected):
+                    automover.validate_groups(data, ROOT)
+
+    def test_dry_run_and_apply_move_complete_folder_from_list_record(self):
+        contents = json.dumps([
+            {"作者ID": "other-author"},
+            {"作者ID": "author-123", "作者昵称": "Kelly", "作品标签": "健身穿搭 小麦色"},
+        ], ensure_ascii=False)
+        with write_tree({
+            "automover.yaml": METADATA_SAMPLE,
+            "post_001/metadata.json": contents,
+            "post_001/image.jpeg": "image",
+            "post_001/nested/clip.webm": "video",
+            "author-123.jpeg": "loose image",
+        }) as name:
+            cwd = Path(name)
+            code, out, err = run(cwd, [])
+            self.assertEqual(code, 0, err)
+            self.assertIn("post_001 -> sorted/Kelly/post_001", out)
+            self.assertIn("metadata: metadata.json record 2, 作者ID='author-123'", out)
+            self.assertTrue((cwd / "post_001/image.jpeg").is_file())
+            code, out, err = run(cwd, ["--apply"])
+            self.assertEqual(code, 0, err)
+            self.assertFalse((cwd / "post_001").exists())
+            self.assertEqual((cwd / "sorted/Kelly/post_001/metadata.json").read_text(), contents)
+            self.assertEqual((cwd / "sorted/Kelly/post_001/image.jpeg").read_text(), "image")
+            self.assertEqual((cwd / "sorted/Kelly/post_001/nested/clip.webm").read_text(), "video")
+            self.assertTrue((cwd / "author-123.jpeg").is_file())
+
+    def test_metadata_modes_unicode_and_string_fields(self):
+        for mode in ("exact", "whole_word"):
+            for name_form in ("NFC", "NFD"):
+                for rule_form in ("NFC", "NFD"):
+                    for term in ("café", "이주은"):
+                        rule = automover.MetadataRule(
+                            "metadata.json", ("author",),
+                            (unicodedata.normalize(rule_form, term),), mode,
+                        )
+                        value = unicodedata.normalize(name_form, term)
+                        with self.subTest(mode=mode, term=term, name_form=name_form, rule_form=rule_form):
+                            reason = automover.metadata_match_reason([{"author": value}], rule)
+                            self.assertIn(repr(value), reason)
+                            self.assertIsNone(automover.metadata_match_reason([{"author": "unrelated"}], rule))
+        rule = automover.MetadataRule("metadata.json", ("tags",), ("ive",), "whole_word")
+        for value in ("live", "IVE", 123, ["ive"], {"text": "ive"}, None):
+            with self.subTest(value=value):
+                self.assertIsNone(automover.metadata_match_reason([{"tags": value}], rule))
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "#ive_live"}], rule))
+        self.assertIsNone(automover.metadata_match_reason(
+            [{"tags": "#ive_live"}], replace(rule, match="exact")
+        ))
+        chinese = replace(rule, keywords=("健身穿搭",))
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "健身穿搭 小麦色"}], chinese))
+        self.assertIsNone(automover.metadata_match_reason(
+            [{"tags": "健身女教练"}], replace(chinese, keywords=("健身",))
+        ))
+
+    def test_default_mode_and_any_selected_field(self):
+        data = automover.load_simple_yaml(METADATA_SAMPLE)
+        del data["kelly"]["metadata"]["match"]
+        data["kelly"]["metadata"]["fields"] = ["missing", "作品标签"]
+        data["kelly"]["metadata"]["keywords"] = ["unrelated", "健身穿搭"]
+        rule = automover.validate_groups(data, ROOT)[0].metadata
+        self.assertEqual(rule.match, "whole_word")
+        self.assertIsNotNone(automover.metadata_match_reason([{"作品标签": "健身穿搭 小麦色"}], rule))
+        self.assertIsNone(automover.metadata_match_reason([{"作者ID": "健身穿搭"}], rule))
+
+    def test_metadata_errors_warn_once_and_filename_can_still_match(self):
+        config = METADATA_SAMPLE + METADATA_SAMPLE.replace("kelly:", "other:").replace(
+            "sorted/Kelly", "sorted/Other"
+        )
+        # Only the first group matches the folder's name, even when JSON is invalid.
+        config = config.replace("kelly:\n", "kelly:\n  keywords:\n    - post\n")
+        for contents in ("{invalid", '"scalar"', '[{"作者ID": "author-123"}, 123]', "\ud800"):
+            with self.subTest(contents=repr(contents)):
+                with write_tree({"automover.yaml": config, "post/metadata.json": ""}) as name:
+                    cwd = Path(name)
+                    (cwd / "post/metadata.json").write_bytes(contents.encode("utf-8", errors="surrogatepass"))
+                    code, out, err = run(cwd, [])
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err.count("could not read metadata"), 1)
+                    self.assertIn("post/metadata.json", err)
+                    self.assertIn("post -> sorted/Kelly/post", out)
+
+    def test_missing_fields_and_metadata_leave_folder_unmatched(self):
+        for contents in (None, "{}", "[]", '{"作者ID": null}'):
+            files = {"automover.yaml": METADATA_SAMPLE, "post/image.jpeg": "image"}
+            if contents is not None:
+                files["post/metadata.json"] = contents
+            with self.subTest(contents=contents):
+                with write_tree(files) as name:
+                    code, out, err = run(Path(name), ["--apply", "--verbose"])
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertIn("no name or metadata match", out)
+                    self.assertTrue((Path(name) / "post/image.jpeg").is_file())
+
+    def test_wrong_field_type_warns_and_valid_record_can_match(self):
+        with write_tree({
+            "automover.yaml": METADATA_SAMPLE,
+            "post/metadata.json": '[{"作者ID": 123}, {"作者ID": "author-123"}]',
+        }) as name:
+            code, out, err = run(Path(name), [])
+            self.assertEqual(code, 0, err)
+            self.assertIn("record 1, field '作者ID': expected a string", err)
+            self.assertIn("metadata.json record 2", out)
+
+    def test_unreadable_metadata_warns_and_does_not_abort(self):
+        with write_tree({"automover.yaml": METADATA_SAMPLE, "post": None}) as name:
+            cwd = Path(name)
+            original_open = Path.open
+            def open_path(path, *args, **kwargs):
+                if path.name == "metadata.json":
+                    raise PermissionError(13, "Permission denied")
+                return original_open(path, *args, **kwargs)
+            with patch.object(Path, "open", open_path):
+                code, out, err = run(cwd, [])
+            self.assertEqual(code, 0, err)
+            self.assertIn("could not read metadata", err)
+            self.assertIn("Permission denied", err)
+
+    def test_shared_metadata_is_read_once_and_overlap_choices_work(self):
+        config = METADATA_SAMPLE + METADATA_SAMPLE.replace("kelly:", "other:").replace(
+            "sorted/Kelly", "sorted/Other"
+        )
+        with write_tree({
+            "automover.yaml": config,
+            "post/metadata.json": '{"作者ID": "author-123"}',
+        }) as name:
+            cwd = Path(name)
+            original_open = Path.open
+            opened = []
+            def open_path(path, *args, **kwargs):
+                if path.name == "metadata.json":
+                    opened.append(path)
+                return original_open(path, *args, **kwargs)
+            with patch.object(Path, "open", open_path):
+                code, out, err = run(cwd, ["--apply"], stdin_text="2\n", tty=True)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(opened), 1)
+            self.assertIn("matches multiple groups", err)
+            self.assertIn("metadata.json record 1, 作者ID", err)
+            self.assertTrue((cwd / "sorted/Other/post/metadata.json").is_file())
+
+    def test_metadata_folder_conflicts_use_existing_prompt(self):
+        with write_tree({
+            "automover.yaml": METADATA_SAMPLE,
+            "post/metadata.json": '{"作者ID": "author-123"}',
+            "sorted/Kelly/post/image.jpeg": "existing",
+        }) as name:
+            cwd = Path(name)
+            code, out, err = run(cwd, ["--apply"], stdin_text="r\n", tty=True)
+            self.assertEqual(code, 0, err)
+            self.assertIn("Conflict:", err)
+            self.assertTrue((cwd / "sorted/Kelly/post (1)/metadata.json").is_file())
+            self.assertEqual((cwd / "sorted/Kelly/post/image.jpeg").read_text(), "existing")
+
+    def test_mixed_group_matches_files_with_type_rules_and_folders_with_metadata(self):
+        config = METADATA_SAMPLE.replace("files: false", "files: true\n    types:\n      - image")
+        with write_tree({
+            "automover.yaml": config,
+            "post/metadata.json": '{"作者ID": "author-123"}',
+            "image.jpeg": "image",
+            "video.webm": "video",
+        }) as name:
+            cwd = Path(name)
+            code, out, err = run(cwd, ["--apply"])
+            self.assertEqual(code, 0, err)
+            self.assertTrue((cwd / "sorted/Kelly/post/metadata.json").is_file())
+            self.assertTrue((cwd / "sorted/Kelly/image.jpeg").is_file())
+            self.assertTrue((cwd / "video.webm").is_file())
 
 
 class MatchTests(unittest.TestCase):
