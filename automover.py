@@ -904,13 +904,16 @@ def matching_groups(
             type_reason = type_reason_or_miss
 
         name_reason = name_match_reason(name, group)
-        if kind == "dir" and not name_reason and group.metadata is not None:
-            name_reason = metadata_match_reason(
-                (metadata or {}).get(group.metadata.file, []), group.metadata
-            )
         if name_reason is None:
             continue
-        if not name_reason and (kind != "file" or not type_reason):
+        metadata_reason = ""
+        if kind == "dir" and group.metadata is not None:
+            metadata_reason = metadata_match_reason(
+                (metadata or {}).get(group.metadata.file, []), group.metadata
+            )
+            if metadata_reason is None:
+                continue
+        if not (name_reason or type_reason or metadata_reason):
             continue
 
         parts: list[str] = []
@@ -918,6 +921,8 @@ def matching_groups(
             parts.append(name_reason)
         if type_reason:
             parts.append(type_reason)
+        if metadata_reason:
+            parts.append(metadata_reason)
         keyword_hit: Optional[str] = None
         if name_reason.startswith("keyword: "):
             keyword_hit = name_reason[len("keyword: ") :]
@@ -1292,7 +1297,7 @@ Rules:
 - keywords are case-sensitive whole words or phrases in the full basename (including extension). Adjacent Unicode letters/digits prevent a match; spaces, punctuation, and underscores separate words. For example, ive matches ive_live.webm but not live.webm. Use globs such as *ive* for substring matching.
 - globs are case-sensitive fnmatch patterns against the full basename (so IMG_* and *.jpg both work). Do not glob the stem; use extensions for suffix-only filters.
 - Basenames and keywords/globs are normalized to Unicode NFC for matching, so canonically equivalent NFC/NFD text matches. Original filenames, paths, and rule text are preserved for filesystem operations and reporting. Matching remains case-sensitive.
-- Optional metadata matches folders using a JSON file immediately inside each folder. Set folders: true. Required metadata keys are file (a single filename), fields (a list of top-level JSON field names), and keywords (a list of strings). Optional match is exact or whole_word (default). JSON may be an object or a list of objects. Match any keyword against any selected string field in any record, using NFC normalization and case-sensitive comparison. Name and metadata matches are OR for folders. Move the entire folder and its contents together. Files still require their own name/type matchers. Missing metadata gives no metadata match; invalid metadata warns and filename rules can still match. Use files: false for metadata-only groups.
+- Optional metadata matches folders using a JSON file immediately inside each folder. Set folders: true. Required metadata keys are file (a single filename), fields (a list of top-level JSON field names), and keywords (a list of strings). Optional match is exact or whole_word (default). JSON may be an object or a list of objects. Match any keyword against any selected string field in any record, using NFC normalization and case-sensitive comparison. When name rules (keywords/globs) and metadata are both configured for folders, both must match. Metadata-only folder rules require just a metadata match. Move the entire folder and its contents together. Files still require their own name/type matchers. Missing or invalid metadata prevents matching a metadata-enabled group; invalid metadata warns. Groups using only filename rules can still match. Use files: false for metadata-only groups.
 - A group needs at least one of: keywords, globs, types, extensions, metadata. Name matchers (keywords/globs) are OR; the file type/extension filter is AND with the name matchers.
 - Do not invent types. Use extensions for suffixes that are not in the lists above. video does not include .ts (TypeScript collision).
 - documents includes office files plus .txt/.md/.csv and similar text notes, not HTML.
@@ -1398,7 +1403,7 @@ def plan_moves(
                 plan.skipped.append(
                     Action(
                         entry, None, None, None, "skip_unmatched",
-                        "no name or metadata match" if metadata_rules and kind == "dir"
+                        "name/metadata requirements not satisfied" if metadata_rules and kind == "dir"
                         else "no match",
                     )
                 )

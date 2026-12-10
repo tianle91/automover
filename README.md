@@ -39,7 +39,8 @@ Each top-level key is a group, except the optional `move_target_templates` secti
 | `globs` | Case-sensitive `fnmatch` patterns against the full basename (`IMG_*`, `*.jpg`). Keywords and globs are OR. |
 | `metadata` | Optional folder matcher with `file`, `fields`, `keywords`, and optional `match`. Requires `folders: true`. |
 
-Type filters apply to **files only**. Folders match on keywords, globs, or metadata.
+Type filters apply to **files only**. Folders must satisfy their configured
+name and metadata requirements.
 
 A file matches when:
 
@@ -82,14 +83,17 @@ while `健身` does not match inside `健身女教练`. Both modes use Unicode N
 normalization and case-sensitive comparison.
 
 Metadata matching requires `folders: true`. A group with `files: true` must also
-provide valid filename or type rules for files. For folders, a filename keyword,
-glob, or metadata match qualifies independently. Multiple matching groups use the
+provide valid filename or type rules for files. For folders with both name rules
+(keywords/globs) and metadata, both must match. Keywords and globs remain OR
+alternatives within the name rules. Metadata-only rules require just the metadata
+match. Multiple matching groups use the
 existing overlap selection, and destination conflicts use the usual resolution.
 
 `metadata.file` must be a single filename immediately inside each candidate
 folder. Each distinct metadata file is read once per folder during planning.
-Missing metadata gives no metadata match. Malformed or unreadable JSON produces
-a warning identifying its path, and filename rules can still match. Dry-runs and
+Missing metadata prevents the folder from matching a metadata-enabled group.
+Malformed or unreadable JSON produces a warning identifying its path and also
+prevents a metadata match. Groups using only filename rules can still match. Dry-runs and
 interactive group choices show the metadata file, record number, field, value,
 and matching keyword. Verbose output identifies unmatched folders.
 
@@ -188,6 +192,7 @@ If a config already exists, it is included so the agent can revise it. Hidden na
 - Glob match is case-sensitive `fnmatch` on the same basename (not the stem), so `IMG_*` and `*.jpg` both work.
 - Basenames and keywords/globs are normalized to Unicode NFC for comparison, so canonically equivalent NFC/NFD spellings match (for example, composed and decomposed `café`). Original filenames, paths, and rule text are preserved for moves and reporting. Matching stays case-sensitive and uses canonical normalization only.
 - Multiple keywords/globs in one group are OR. `types` and `extensions` together are OR (union). Name matchers **and** the type filter are AND.
+- Folders must match both name rules and metadata when both are configured. Within metadata, any configured keyword matching any selected string field in any record satisfies the metadata requirement.
 - Extensions use the last suffix (`Path.suffix`), not the stem. `Photo.JPG` is an image. `tar.gz` is matched as a trailing compound suffix.
 - Hidden names (starting with `.`), the config file, each target directory inside the scan path, and symlinks are skipped. Targets are resolved relative to the config file's directory; targets outside the scan path are supported and emit a warning unless `--no-warn-external-targets` is used.
 - Re-running is idempotent: items already inside a target folder are not scanned.
