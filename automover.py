@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import json
 import re
 import shutil
 import stat
@@ -357,7 +358,7 @@ def load_simple_yaml(text: str) -> Any:
 # ---------------------------------------------------------------------------
 
 REQUIRED_GROUP_KEYS = frozenset({"target_path", "move_targets"})
-OPTIONAL_GROUP_KEYS = frozenset({"keywords", "globs"})
+OPTIONAL_GROUP_KEYS = frozenset({"keywords", "globs", "metadata"})
 GROUP_KEYS = REQUIRED_GROUP_KEYS | OPTIONAL_GROUP_KEYS
 
 REQUIRED_MOVE_TARGET_KEYS = frozenset({"files", "folders"})
@@ -395,6 +396,14 @@ def name_has_extension(filename: str, extensions: Iterable[str]) -> bool:
 
 
 @dataclass(frozen=True)
+class MetadataRule:
+    file: str
+    fields: tuple[str, ...]
+    keywords: tuple[str, ...]
+    match: str
+
+
+@dataclass(frozen=True)
 class Group:
     name: str
     target_path: str
@@ -405,6 +414,7 @@ class Group:
     globs: tuple[str, ...]
     types: tuple[str, ...]
     extensions: tuple[str, ...]
+    metadata: Optional[MetadataRule] = None
 
 
 def _parse_unique_strings(value: Any, *, field: str, group_name: str) -> list[str]:
@@ -428,6 +438,39 @@ def _parse_keywords(value: Any, *, group_name: str) -> list[str]:
     if value is None:
         return []
     return _parse_unique_strings(value, field="keywords", group_name=group_name)
+
+
+def _parse_metadata(value: Any, *, group_name: str) -> MetadataRule:
+    prefix = f"group {group_name!r}: metadata"
+    if not isinstance(value, dict):
+        raise ConfigError(f"{prefix} must be a mapping")
+    required = {"file", "fields", "keywords"}
+    missing = required - set(value)
+    extra = set(value) - required - {"match"}
+    if missing:
+        raise ConfigError(f"{prefix} missing keys: {', '.join(sorted(missing))}")
+    if extra:
+        raise ConfigError(f"{prefix} unknown keys: {', '.join(sorted(extra))}")
+    filename = value["file"]
+    if (
+        not isinstance(filename, str)
+        or not filename.strip()
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+    ):
+        raise ConfigError(f"{prefix}.file must be a single filename inside each folder")
+    fields = _parse_unique_strings(
+        value["fields"], field="metadata.fields", group_name=group_name
+    )
+    keywords = _parse_unique_strings(
+        value["keywords"], field="metadata.keywords", group_name=group_name
+    )
+    mode = value.get("match", "whole_word")
+    if mode not in ("exact", "whole_word"):
+        raise ConfigError(f"{prefix}.match must be exact or whole_word")
+    return MetadataRule(filename, tuple(fields), tuple(keywords), mode)
 
 
 def _parse_globs(value: Any, *, group_name: str) -> list[str]:
@@ -596,10 +639,18 @@ def validate_groups(
 
         parsed_keywords = _parse_keywords(body.get("keywords"), group_name=name)
         parsed_globs = _parse_globs(body.get("globs"), group_name=name)
-        name_matchers = bool(parsed_keywords or parsed_globs)
-        if move_folders and not name_matchers:
+        metadata = (
+            _parse_metadata(body["metadata"], group_name=name)
+            if "metadata" in body else None
+        )
+        if metadata is not None and not move_folders:
             raise ConfigError(
-                f"group {name!r}: folders: true requires keywords or globs "
+                f"group {name!r}: metadata only matches folders; set folders: true"
+            )
+        name_matchers = bool(parsed_keywords or parsed_globs)
+        if move_folders and not name_matchers and metadata is None:
+            raise ConfigError(
+                f"group {name!r}: folders: true requires keywords or globs or metadata "
                 "(types/extensions only apply to files)"
             )
         if (
@@ -609,7 +660,8 @@ def validate_groups(
             and not parsed_extensions
         ):
             raise ConfigError(
-                f"group {name!r}: files: true requires keywords, globs, types, or extensions"
+                f"group {name!r}: files: true requires keywords, globs, types, or extensions; "
+                "metadata only matches folders (use files: false for metadata-only groups)"
             )
 
         groups.append(
@@ -623,6 +675,7 @@ def validate_groups(
                 globs=tuple(parsed_globs),
                 types=tuple(parsed_types),
                 extensions=tuple(parsed_extensions),
+                metadata=metadata,
             )
         )
     if not groups:
@@ -749,6 +802,15 @@ def file_type_reason(name: str, group: Group) -> Optional[str]:
     return None
 
 
+def keyword_matches(text: str, keyword: str, mode: str = "whole_word") -> bool:
+    text = unicodedata.normalize("NFC", text)
+    keyword = unicodedata.normalize("NFC", keyword)
+    if mode == "exact":
+        return text == keyword
+    # Unicode letters/digits bound words; underscores separate filename words.
+    return re.search(r"(?<![^\W_])" + re.escape(keyword) + r"(?![^\W_])", text) is not None
+
+
 def name_match_reason(name: str, group: Group) -> Optional[str]:
     """How this basename hits keywords/globs.
 
@@ -757,22 +819,76 @@ def name_match_reason(name: str, group: Group) -> Optional[str]:
     """
     if not group.keywords and not group.globs:
         return ""
-    normalized_name = unicodedata.normalize("NFC", name)
     for keyword in group.keywords:
-        normalized_keyword = unicodedata.normalize("NFC", keyword)
-        # Unicode letters/digits bound words; underscores separate filename words.
-        if re.search(
-            r"(?<![^\W_])" + re.escape(normalized_keyword) + r"(?![^\W_])",
-            normalized_name,
-        ):
+        if keyword_matches(name, keyword):
             return f"keyword: {keyword}"
+    normalized_name = unicodedata.normalize("NFC", name)
     for pattern in group.globs:
         if fnmatch.fnmatchcase(normalized_name, unicodedata.normalize("NFC", pattern)):
             return f"glob: {pattern}"
     return None
 
 
-def matching_groups(name: str, kind: str, groups: Iterable[Group]) -> list[Match]:
+def load_folder_metadata(
+    folder: Path,
+    rules: Iterable[MetadataRule],
+    warn: Callable[[str], None],
+) -> dict[str, list[dict[str, Any]]]:
+    fields_by_file: dict[str, set[str]] = {}
+    for rule in rules:
+        fields_by_file.setdefault(rule.file, set()).update(rule.fields)
+    loaded: dict[str, list[dict[str, Any]]] = {}
+    for filename, fields in fields_by_file.items():
+        path = folder / filename
+        try:
+            with path.open(encoding="utf-8-sig") as stream:
+                data = json.load(stream)
+            records = [data] if isinstance(data, dict) else data
+            if not isinstance(records, list) or not all(
+                isinstance(record, dict) for record in records
+            ):
+                raise ValueError("expected a JSON object or a list of objects")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError) as exc:
+            warn(f"could not read metadata {path}: {exc}")
+            continue
+        loaded[filename] = records
+        for index, record in enumerate(records, 1):
+            for field_name in sorted(fields):
+                value = record.get(field_name)
+                if value is not None and not isinstance(value, str):
+                    warn(
+                        f"metadata {path} record {index}, field {field_name!r}: "
+                        "expected a string; ignoring this value"
+                    )
+    return loaded
+
+
+def metadata_match_reason(
+    records: list[dict[str, Any]], rule: MetadataRule
+) -> Optional[str]:
+    for index, record in enumerate(records, 1):
+        for field_name in rule.fields:
+            value = record.get(field_name)
+            if not isinstance(value, str):
+                continue
+            for keyword in rule.keywords:
+                if keyword_matches(value, keyword, rule.match):
+                    return (
+                        f"metadata: {rule.file} record {index}, {field_name}={value!r} "
+                        f"(keyword: {keyword!r})"
+                    )
+    return None
+
+
+def matching_groups(
+    name: str,
+    kind: str,
+    groups: Iterable[Group],
+    *,
+    metadata: Optional[dict[str, list[dict[str, Any]]]] = None,
+) -> list[Match]:
     hits: list[Match] = []
     for group in groups:
         if kind == "dir" and not group.move_folders:
@@ -788,6 +904,10 @@ def matching_groups(name: str, kind: str, groups: Iterable[Group]) -> list[Match
             type_reason = type_reason_or_miss
 
         name_reason = name_match_reason(name, group)
+        if kind == "dir" and not name_reason and group.metadata is not None:
+            name_reason = metadata_match_reason(
+                (metadata or {}).get(group.metadata.file, []), group.metadata
+            )
         if name_reason is None:
             continue
         if not name_reason and (kind != "file" or not type_reason):
@@ -1168,11 +1288,12 @@ Rules:
 - types is optional. Supported values only:
 {format_type_catalog()}
 - extensions is optional (jpg or .jpg). Unioned with types. Match the last suffix (Path.suffix), not the stem. Compound suffixes like tar.gz match the trailing name.
-- types/extensions apply to files only. folders: true requires keywords or globs.
+- types/extensions apply to files only. folders: true requires keywords, globs, or metadata.
 - keywords are case-sensitive whole words or phrases in the full basename (including extension). Adjacent Unicode letters/digits prevent a match; spaces, punctuation, and underscores separate words. For example, ive matches ive_live.webm but not live.webm. Use globs such as *ive* for substring matching.
 - globs are case-sensitive fnmatch patterns against the full basename (so IMG_* and *.jpg both work). Do not glob the stem; use extensions for suffix-only filters.
 - Basenames and keywords/globs are normalized to Unicode NFC for matching, so canonically equivalent NFC/NFD text matches. Original filenames, paths, and rule text are preserved for filesystem operations and reporting. Matching remains case-sensitive.
-- A group needs at least one of: keywords, globs, types, extensions. Name matchers (keywords/globs) are OR; the type/extension filter is AND with the name matchers.
+- Optional metadata matches folders using a JSON file immediately inside each folder. Set folders: true. Required metadata keys are file (a single filename), fields (a list of top-level JSON field names), and keywords (a list of strings). Optional match is exact or whole_word (default). JSON may be an object or a list of objects. Match any keyword against any selected string field in any record, using NFC normalization and case-sensitive comparison. Name and metadata matches are OR for folders. Move the entire folder and its contents together. Files still require their own name/type matchers. Missing metadata gives no metadata match; invalid metadata warns and filename rules can still match. Use files: false for metadata-only groups.
+- A group needs at least one of: keywords, globs, types, extensions, metadata. Name matchers (keywords/globs) are OR; the file type/extension filter is AND with the name matchers.
 - Do not invent types. Use extensions for suffixes that are not in the lists above. video does not include .ts (TypeScript collision).
 - documents includes office files plus .txt/.md/.csv and similar text notes, not HTML.
 - Prefer types for media/document dumps; use globs for patterned names; use keywords for distinctive tokens.
@@ -1255,19 +1376,31 @@ def plan_moves(
     stdin: TextIO,
     prompt_out: TextIO,
     verbose: bool,
+    warn: Optional[Callable[[str], None]] = None,
 ) -> Plan:
     plan = Plan()
     interactive = can_prompt(stdin)
+    metadata_rules = [group.metadata for group in groups if group.metadata is not None]
+    if warn is None:
+        def warn(message: str) -> None:
+            prompt_out.write(f"warning: {message}\n")
 
     for entry in entries:
         kind = classify_entry(entry)
         if kind not in ("file", "dir"):
             continue
-        hits = matching_groups(entry.name, kind, groups)
+        metadata = {}
+        if kind == "dir" and metadata_rules:
+            metadata = load_folder_metadata(entry, metadata_rules, warn)
+        hits = matching_groups(entry.name, kind, groups, metadata=metadata)
         if not hits:
             if verbose:
                 plan.skipped.append(
-                    Action(entry, None, None, None, "skip_unmatched", "no match")
+                    Action(
+                        entry, None, None, None, "skip_unmatched",
+                        "no name or metadata match" if metadata_rules and kind == "dir"
+                        else "no match",
+                    )
                 )
             continue
 
@@ -1552,7 +1685,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="automover",
         description=(
             "Move top-level files and folders using automover.yaml. "
-            "Match on case-sensitive whole keywords, globs, and/or file types. "
+            "Match on case-sensitive whole keywords, globs, file types, or folder metadata. "
             "Default mode is dry-run. "
             "Use --prompt (or: prompt) to print an AI prompt for generating the YAML; "
             "automover does not call a model."
@@ -1712,6 +1845,7 @@ def main(
             stdin=stdin,
             prompt_out=stderr,
             verbose=args.verbose,
+            warn=warn,
         )
         plan.skipped = early_skipped + plan.skipped
     except UserAbort as exc:

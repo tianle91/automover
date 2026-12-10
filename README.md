@@ -37,8 +37,9 @@ Each top-level key is a group, except the optional `move_target_templates` secti
 | `move_targets.extensions` | Optional suffix list (`jpg` or `.jpg`). Unioned with `types`. Matches the last suffix (`Path.suffix`), not the stem. Compound values like `tar.gz` match the trailing name. |
 | `keywords` | Case-sensitive **whole words or phrases** in the full basename. Adjacent Unicode letters/digits prevent a match. Spaces, punctuation, and underscores separate words. |
 | `globs` | Case-sensitive `fnmatch` patterns against the full basename (`IMG_*`, `*.jpg`). Keywords and globs are OR. |
+| `metadata` | Optional folder matcher with `file`, `fields`, `keywords`, and optional `match`. Requires `folders: true`. |
 
-Type filters apply to **files only**. Folders still match on keywords or globs.
+Type filters apply to **files only**. Folders match on keywords, globs, or metadata.
 
 A file matches when:
 
@@ -47,6 +48,50 @@ A file matches when:
 3. if `types` and/or `extensions` are set, the last suffix is in that allow-list
 
 See `examples/automover.yaml` for a fuller sample.
+
+### Matching folders by JSON metadata
+
+To sort downloaded post folders with opaque names, configure a `metadata` rule.
+For example, this matches an author's ID in each folder's `metadata.json` and
+moves the entire folder, including its JSON and media, into `sorted/Kelly`.
+
+```yaml
+kelly:
+  target_path: sorted/Kelly
+  move_targets:
+    files: false
+    folders: true
+  metadata:
+    file: metadata.json
+    fields:
+      - 作者ID
+    keywords:
+      - "59565ee66a6a6930e3623e3c"
+    match: exact
+```
+
+The JSON root can be an object or a list of objects. Any keyword matching any
+selected string field in any record qualifies. Field names refer to top-level
+keys and are matched literally. Missing fields and null values give no match.
+Other field value types produce a warning and are ignored.
+
+`match: exact` compares the entire field value, which suits IDs and nicknames.
+The default `match: whole_word` uses the same word boundaries as filename
+keywords. For example, `健身穿搭` matches in the space-separated `作品标签` field,
+while `健身` does not match inside `健身女教练`. Both modes use Unicode NFC
+normalization and case-sensitive comparison.
+
+Metadata matching requires `folders: true`. A group with `files: true` must also
+provide valid filename or type rules for files. For folders, a filename keyword,
+glob, or metadata match qualifies independently. Multiple matching groups use the
+existing overlap selection, and destination conflicts use the usual resolution.
+
+`metadata.file` must be a single filename immediately inside each candidate
+folder. Each distinct metadata file is read once per folder during planning.
+Missing metadata gives no metadata match. Malformed or unreadable JSON produces
+a warning identifying its path, and filename rules can still match. Dry-runs and
+interactive group choices show the metadata file, record number, field, value,
+and matching keyword. Verbose output identifies unmatched folders.
 
 ### Reusing move targets
 
