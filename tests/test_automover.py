@@ -611,7 +611,7 @@ by_name:
             ("fields", [], "non-empty list"),
             ("fields", ["作者ID", "作者ID"], "duplicate metadata.fields"),
             ("keywords", [123], "must contain non-empty strings"),
-            ("match", "contains", "must be exact or whole_word"),
+            ("match", "contains", "must be exact, whole_word, or person_name"),
             ("unexpected", True, "unknown keys"),
         )
         for key, value, expected in cases:
@@ -690,6 +690,63 @@ by_name:
         self.assertEqual(rule.match, "whole_word")
         self.assertIsNotNone(automover.metadata_match_reason([{"作品标签": "健身穿搭 小麦色"}], rule))
         self.assertIsNone(automover.metadata_match_reason([{"作者ID": "健身穿搭"}], rule))
+
+    def test_person_name_mode_and_case_sensitive(self):
+        rule = automover.MetadataRule(
+            "metadata.json", ("tags",), ("Karina",), "person_name"
+        )
+        # Default is case-sensitive, like every other mode.
+        self.assertIsNone(automover.metadata_match_reason([{"tags": "#KARINA"}], rule))
+        folded = replace(rule, case_sensitive=False)
+        # person_name matches names embedded in unsegmented text.
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "#karina_aespa"}], folded))
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "카리나 karina"}], folded))
+        self.assertIsNone(automover.metadata_match_reason([{"tags": "unrelated"}], folded))
+        # case_sensitive folds comparison for exact and whole_word modes too.
+        exact = replace(rule, match="exact", case_sensitive=False)
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "KARINA"}], exact))
+        self.assertIsNone(automover.metadata_match_reason([{"tags": "KARINA "}], exact))
+        whole_word = replace(rule, match="whole_word", case_sensitive=False)
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "#KARINA"}], whole_word))
+        self.assertIsNone(automover.metadata_match_reason([{"tags": "#KARINAS"}], whole_word))
+
+    def test_context_keywords_require_context_in_same_record(self):
+        data = automover.load_simple_yaml(METADATA_SAMPLE)
+        data["kelly"]["metadata"]["fields"] = ["tags", "title", "desc"]
+        data["kelly"]["metadata"]["keywords"] = ["冬天", "author-123"]
+        data["kelly"]["metadata"]["match"] = "person_name"
+        data["kelly"]["metadata"]["case_sensitive"] = False
+        data["kelly"]["metadata"]["context_keywords"] = {"冬天": ["aespa", "에스파"]}
+        rule = automover.validate_groups(data, ROOT)[0].metadata
+        # A guarded keyword needs its context keyword in the same record.
+        self.assertIsNone(automover.metadata_match_reason([{"tags": "冬天穿搭"}], rule))
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "冬天", "title": "#aespa"}], rule))
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "冬天", "desc": "에스파 직캠"}], rule))
+        # Unguarded keywords still match without context.
+        self.assertIsNotNone(automover.metadata_match_reason([{"tags": "author-123"}], rule))
+        # Context in a different record does not satisfy the requirement.
+        self.assertIsNone(automover.metadata_match_reason([{"tags": "冬天"}, {"tags": "aespa"}], rule))
+
+    def test_metadata_validation_case_sensitive_and_context_keywords(self):
+        cases = (
+            ("case_sensitive", "false", "must be a boolean"),
+            ("context_keywords", {}, "must be a non-empty mapping"),
+            ("context_keywords", [], "must be a non-empty mapping"),
+            ("context_keywords", {"冬天": ["aespa"]}, "is not listed in metadata.keywords"),
+            ("context_keywords", {"author-123": []}, "must be a non-empty list"),
+            ("context_keywords", {"author-123": ["kelly", "kelly"]}, "duplicate metadata.context_keywords"),
+        )
+        for key, value, expected in cases:
+            data = automover.load_simple_yaml(METADATA_SAMPLE)
+            data["kelly"]["metadata"][key] = value
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(automover.ConfigError, expected):
+                    automover.validate_groups(data, ROOT)
+        # A valid guarded keyword validates.
+        data = automover.load_simple_yaml(METADATA_SAMPLE)
+        data["kelly"]["metadata"]["context_keywords"] = {"author-123": ["kelly"]}
+        rule = automover.validate_groups(data, ROOT)[0].metadata
+        self.assertEqual(rule.context_keywords, (("author-123", ("kelly",)),))
 
     def test_metadata_errors_warn_once_and_name_cannot_bypass_metadata(self):
         config = METADATA_SAMPLE + METADATA_SAMPLE.replace("kelly:", "other:").replace(

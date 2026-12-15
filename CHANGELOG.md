@@ -11,6 +11,8 @@ The current version is the single line in [`VERSION`](VERSION). `python3 automov
 
 ### Added
 
+- Metadata `match: person_name` matches keywords as substrings of selected field values, for person names embedded in unsegmented text. Optional `case_sensitive: false` case-folds field values and keywords before comparison, and optional `context_keywords` requires a guarded keyword's context keywords to appear in the same record.
+
 - Opt-in folder matching using selected string fields in JSON metadata, with exact or whole-word keywords, Unicode NFC normalization, and match explanations. Supports JSON objects and lists of objects, validates folder/file rule combinations, and warns about invalid metadata.
 
 - Interactive destination conflict prompts compare source and destination paths, entry types, file sizes, and UTC modification times before asking for a decision.
