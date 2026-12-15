@@ -401,6 +401,8 @@ class MetadataRule:
     fields: tuple[str, ...]
     keywords: tuple[str, ...]
     match: str
+    case_sensitive: bool = True
+    context_keywords: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -445,8 +447,9 @@ def _parse_metadata(value: Any, *, group_name: str) -> MetadataRule:
     if not isinstance(value, dict):
         raise ConfigError(f"{prefix} must be a mapping")
     required = {"file", "fields", "keywords"}
+    optional = {"match", "case_sensitive", "context_keywords"}
     missing = required - set(value)
-    extra = set(value) - required - {"match"}
+    extra = set(value) - required - optional
     if missing:
         raise ConfigError(f"{prefix} missing keys: {', '.join(sorted(missing))}")
     if extra:
@@ -468,9 +471,58 @@ def _parse_metadata(value: Any, *, group_name: str) -> MetadataRule:
         value["keywords"], field="metadata.keywords", group_name=group_name
     )
     mode = value.get("match", "whole_word")
-    if mode not in ("exact", "whole_word"):
-        raise ConfigError(f"{prefix}.match must be exact or whole_word")
-    return MetadataRule(filename, tuple(fields), tuple(keywords), mode)
+    if mode not in ("exact", "whole_word", "person_name"):
+        raise ConfigError(f"{prefix}.match must be exact, whole_word, or person_name")
+    case_sensitive = value.get("case_sensitive", True)
+    if not isinstance(case_sensitive, bool):
+        raise ConfigError(f"{prefix}.case_sensitive must be a boolean")
+    context_keywords = _parse_context_keywords(
+        value.get("context_keywords"), keywords=tuple(keywords), group_name=group_name
+    )
+    return MetadataRule(
+        filename,
+        tuple(fields),
+        tuple(keywords),
+        mode,
+        case_sensitive,
+        context_keywords,
+    )
+
+
+def _parse_context_keywords(
+    value: Any, *, keywords: tuple[str, ...], group_name: str
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Parse optional metadata.context_keywords: keyword -> context keywords.
+
+    A context keyword is required to appear in the same metadata record before
+    the keyword it guards matches. Guarded keywords must be listed in keywords.
+    """
+    prefix = f"group {group_name!r}: metadata.context_keywords"
+    if value is None:
+        return ()
+    if not isinstance(value, dict) or not value:
+        raise ConfigError(f"{prefix} must be a non-empty mapping")
+    parsed: list[tuple[str, tuple[str, ...]]] = []
+    seen: set[str] = set()
+    for keyword, contexts in value.items():
+        if not isinstance(keyword, str) or not keyword:
+            raise ConfigError(f"{prefix} keys must be non-empty strings")
+        if keyword not in keywords:
+            raise ConfigError(
+                f"{prefix} key {keyword!r} is not listed in metadata.keywords"
+            )
+        if keyword in seen:
+            raise ConfigError(f"{prefix} duplicate keyword {keyword!r}")
+        seen.add(keyword)
+        contexts_tuple = tuple(
+            _parse_unique_strings(
+                contexts,
+                field=f"metadata.context_keywords[{keyword!r}]",
+                group_name=group_name,
+            )
+        )
+        parsed.append((keyword, contexts_tuple))
+    return tuple(parsed)
 
 
 def _parse_globs(value: Any, *, group_name: str) -> list[str]:
@@ -802,11 +854,20 @@ def file_type_reason(name: str, group: Group) -> Optional[str]:
     return None
 
 
-def keyword_matches(text: str, keyword: str, mode: str = "whole_word") -> bool:
+def keyword_matches(
+    text: str, keyword: str, mode: str = "whole_word", case_sensitive: bool = True
+) -> bool:
     text = unicodedata.normalize("NFC", text)
     keyword = unicodedata.normalize("NFC", keyword)
+    if not case_sensitive:
+        text = text.casefold()
+        keyword = keyword.casefold()
     if mode == "exact":
         return text == keyword
+    if mode == "person_name":
+        # Person names appear embedded in unsegmented text (especially CJK),
+        # so match them as substrings without word-boundary requirements.
+        return keyword in text
     # Unicode letters/digits bound words; underscores separate filename words.
     return re.search(r"(?<![^\W_])" + re.escape(keyword) + r"(?![^\W_])", text) is not None
 
@@ -868,16 +929,39 @@ def load_folder_metadata(
 def metadata_match_reason(
     records: list[dict[str, Any]], rule: MetadataRule
 ) -> Optional[str]:
+    context_by_keyword = dict(rule.context_keywords)
     for index, record in enumerate(records, 1):
+        values = [
+            value
+            for value in (record.get(field_name) for field_name in rule.fields)
+            if isinstance(value, str)
+        ]
+        # A guarded keyword only matches when one of its context keywords also
+        # appears in this record.
+        guarded_ok = {
+            keyword
+            for keyword, contexts in context_by_keyword.items()
+            if any(
+                keyword_matches(value, context, rule.match, rule.case_sensitive)
+                for value in values
+                for context in contexts
+            )
+        }
         for field_name in rule.fields:
             value = record.get(field_name)
             if not isinstance(value, str):
                 continue
             for keyword in rule.keywords:
-                if keyword_matches(value, keyword, rule.match):
+                if keyword in context_by_keyword and keyword not in guarded_ok:
+                    continue
+                if keyword_matches(value, keyword, rule.match, rule.case_sensitive):
+                    detail = f"keyword: {keyword!r}"
+                    if keyword in context_by_keyword:
+                        contexts = context_by_keyword[keyword]
+                        detail += f"; context required: {', '.join(map(repr, contexts))}"
                     return (
                         f"metadata: {rule.file} record {index}, {field_name}={value!r} "
-                        f"(keyword: {keyword!r})"
+                        f"({detail})"
                     )
     return None
 
@@ -1297,7 +1381,7 @@ Rules:
 - keywords are case-sensitive whole words or phrases in the full basename (including extension). Adjacent Unicode letters/digits prevent a match; spaces, punctuation, and underscores separate words. For example, ive matches ive_live.webm but not live.webm. Use globs such as *ive* for substring matching.
 - globs are case-sensitive fnmatch patterns against the full basename (so IMG_* and *.jpg both work). Do not glob the stem; use extensions for suffix-only filters.
 - Basenames and keywords/globs are normalized to Unicode NFC for matching, so canonically equivalent NFC/NFD text matches. Original filenames, paths, and rule text are preserved for filesystem operations and reporting. Matching remains case-sensitive.
-- Optional metadata matches folders using a JSON file immediately inside each folder. Set folders: true. Required metadata keys are file (a single filename), fields (a list of top-level JSON field names), and keywords (a list of strings). Optional match is exact or whole_word (default). JSON may be an object or a list of objects. Match any keyword against any selected string field in any record, using NFC normalization and case-sensitive comparison. When name rules (keywords/globs) and metadata are both configured for folders, both must match. Metadata-only folder rules require just a metadata match. Move the entire folder and its contents together. Files still require their own name/type matchers. Missing or invalid metadata prevents matching a metadata-enabled group; invalid metadata warns. Groups using only filename rules can still match. Use files: false for metadata-only groups.
+- Optional metadata matches folders using a JSON file immediately inside each folder. Set folders: true. Required metadata keys are file (a single filename), fields (a list of top-level JSON field names), and keywords (a list of strings). Optional match is exact, whole_word (default), or person_name: person_name matches keywords as substrings of any selected field value, for person names embedded in unsegmented text (e.g. CJK). Optional case_sensitive (default true) case-folds text and keywords before comparison. Optional context_keywords maps a keyword to a list of context keywords; a guarded keyword matches only when one of its context keywords appears in the same record, and its keys must be listed in keywords. JSON may be an object or a list of objects. Match any keyword against any selected string field in any record, using NFC normalization and case-sensitive comparison unless case_sensitive: false. When name rules (keywords/globs) and metadata are both configured for folders, both must match. Metadata-only folder rules require just a metadata match. Move the entire folder and its contents together. Files still require their own name/type matchers. Missing or invalid metadata prevents matching a metadata-enabled group; invalid metadata warns. Groups using only filename rules can still match. Use files: false for metadata-only groups.
 - A group needs at least one of: keywords, globs, types, extensions, metadata. Name matchers (keywords/globs) are OR; the file type/extension filter is AND with the name matchers.
 - Do not invent types. Use extensions for suffixes that are not in the lists above. video does not include .ts (TypeScript collision).
 - documents includes office files plus .txt/.md/.csv and similar text notes, not HTML.

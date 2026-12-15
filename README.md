@@ -37,7 +37,7 @@ Each top-level key is a group, except the optional `move_target_templates` secti
 | `move_targets.extensions` | Optional suffix list (`jpg` or `.jpg`). Unioned with `types`. Matches the last suffix (`Path.suffix`), not the stem. Compound values like `tar.gz` match the trailing name. |
 | `keywords` | Case-sensitive **whole words or phrases** in the full basename. Adjacent Unicode letters/digits prevent a match. Spaces, punctuation, and underscores separate words. |
 | `globs` | Case-sensitive `fnmatch` patterns against the full basename (`IMG_*`, `*.jpg`). Keywords and globs are OR. |
-| `metadata` | Optional folder matcher with `file`, `fields`, `keywords`, and optional `match`. Requires `folders: true`. |
+| `metadata` | Optional folder matcher with `file`, `fields`, `keywords`, and optional `match`, `case_sensitive`, and `context_keywords`. Requires `folders: true`. |
 
 Type filters apply to **files only**. Folders must satisfy their configured
 name and metadata requirements.
@@ -79,8 +79,16 @@ Other field value types produce a warning and are ignored.
 `match: exact` compares the entire field value, which suits IDs and nicknames.
 The default `match: whole_word` uses the same word boundaries as filename
 keywords. For example, `健身穿搭` matches in the space-separated `作品标签` field,
-while `健身` does not match inside `健身女教练`. Both modes use Unicode NFC
-normalization and case-sensitive comparison.
+while `健身` does not match inside `健身女教练`. `match: person_name` matches
+keywords as substrings of any selected field value, which suits person names
+embedded in unsegmented text such as CJK titles and tags. All modes use Unicode
+NFC normalization and case-sensitive comparison unless
+`case_sensitive: false` is set, which case-folds field values and keywords
+before comparing. Optional `context_keywords` maps a keyword to a list of
+context keywords; the guarded keyword matches only when one of its context
+keywords appears in the same record, and guarded keywords must be listed in
+`keywords`. This keeps common words from matching unrelated posts, for example
+guarding `冬天` behind `aespa` and `에스파`.
 
 Metadata matching requires `folders: true`. A group with `files: true` must also
 provide valid filename or type rules for files. For folders with both name rules
@@ -192,7 +200,7 @@ If a config already exists, it is included so the agent can revise it. Hidden na
 - Glob match is case-sensitive `fnmatch` on the same basename (not the stem), so `IMG_*` and `*.jpg` both work.
 - Basenames and keywords/globs are normalized to Unicode NFC for comparison, so canonically equivalent NFC/NFD spellings match (for example, composed and decomposed `café`). Original filenames, paths, and rule text are preserved for moves and reporting. Matching stays case-sensitive and uses canonical normalization only.
 - Multiple keywords/globs in one group are OR. `types` and `extensions` together are OR (union). Name matchers **and** the type filter are AND.
-- Folders must match both name rules and metadata when both are configured. Within metadata, any configured keyword matching any selected string field in any record satisfies the metadata requirement.
+- Folders must match both name rules and metadata when both are configured. Within metadata, any configured keyword matching any selected string field in any record satisfies the metadata requirement. Keywords listed as `context_keywords` keys match only when one of their context keywords appears in the same record.
 - Extensions use the last suffix (`Path.suffix`), not the stem. `Photo.JPG` is an image. `tar.gz` is matched as a trailing compound suffix.
 - Hidden names (starting with `.`), the config file, each target directory inside the scan path, and symlinks are skipped. Targets are resolved relative to the config file's directory; targets outside the scan path are supported and emit a warning unless `--no-warn-external-targets` is used.
 - Re-running is idempotent: items already inside a target folder are not scanned.
